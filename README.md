@@ -1,6 +1,6 @@
 # Light‑PDF
 
-[![Version](https://img.shields.io/badge/version-1.1.0-blue.svg)](https://github.com/tanhank/light-pdf/releases/tag/v1.1.0)
+[![Version](https://img.shields.io/badge/version-1.1.1-blue.svg)](https://github.com/tanhank/light-pdf/releases/tag/v1.1.1)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
 Light‑PDF is a minimal, high‑performance PDF reader for Linux built with GTK 3 and Poppler. It focuses on fast rendering, reliable text selection, and a clean native look that follows the system theme.
