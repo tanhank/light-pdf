@@ -1,5 +1,5 @@
 Name:           light-pdf
-Version:        1.1.0
+Version:        1.1.1
 Release:        1%{?dist}
 Summary:        Small PDF reader with text selection
 License:        MIT

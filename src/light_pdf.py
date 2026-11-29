@@ -3,6 +3,8 @@
 
 import os
 import sys
+import subprocess
+import argparse
 from collections import OrderedDict
 
 import cairo
@@ -17,7 +19,7 @@ from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk, Pango, Poppler  # noqa
 
 APP_ID = "io.github.tanhank.LightPdf"
 APP_NAME = "Light-PDF"
-VERSION = "1.1.0"
+VERSION = "1.1.1"
 ICON_FILE = "io.github.tanhank.LightPdf.png"
 PROJECT_URL = "https://github.com/tanhank/light-pdf"
 
@@ -28,7 +30,8 @@ MAX_ZOOM = 6.0
 SELECTION_COLOR = (0.24, 0.47, 0.94, 0.32)
 
 # Rendering budgets. A page surface is dropped once the cache exceeds this.
-CACHE_BUDGET_BYTES = 96 * 1024 * 1024
+CACHE_BUDGET_BYTES = 128 * 1024 * 1024  # increased cache for smoother scrolling
+MAX_PAGE_PIXELS = 12_000_000  # allow larger pages without throttling
 MAX_PAGE_PIXELS = 9_000_000
 KEEP_PAGES = 2
 
