@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Light-PDF
+GenericName=Document Viewer
+Comment=Read PDF documents and select text
+Exec=light-pdf %f
+Icon=io.github.tanhank.LightPdf
+Terminal=false
+Categories=Office;Viewer;
+MimeType=application/pdf;
+Keywords=pdf;reader;document;viewer;text;
+StartupNotify=true
+StartupWMClass=light-pdf
