@@ -1,8 +1,9 @@
 #!/usr/bin/python3
-"""Light-PDF, a small GTK 3 PDF reader with text selection."""
+"""Light-PDF, a small and fast GTK 3 PDF reader with text selection."""
 
 import os
 import sys
+from collections import OrderedDict
 
 import cairo
 import gi
@@ -16,24 +17,24 @@ from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk, Pango, Poppler  # noqa
 
 APP_ID = "io.github.tanhank.LightPdf"
 APP_NAME = "Light-PDF"
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 ICON_FILE = "io.github.tanhank.LightPdf.png"
 PROJECT_URL = "https://github.com/tanhank/light-pdf"
 
 PAGE_MARGIN = 28
 PAGE_SPACING = 24
 MIN_ZOOM = 0.1
-MAX_ZOOM = 5.0
+MAX_ZOOM = 6.0
 SELECTION_COLOR = (0.24, 0.47, 0.94, 0.32)
+
+# Rendering budgets. A page surface is dropped once the cache exceeds this.
+CACHE_BUDGET_BYTES = 96 * 1024 * 1024
+MAX_PAGE_PIXELS = 9_000_000
+KEEP_PAGES = 2
 
 CSS = b"""
 .reader-canvas {
     background-color: @theme_bg_color;
-}
-.page {
-    background-color: #ffffff;
-    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.30);
-    border-radius: 2px;
 }
 .empty-title {
     font-size: 20px;
@@ -81,7 +82,7 @@ def app_icon_path():
     return None
 
 
-def page_rectangle(x1, y1, x2, y2):
+def page_rect(x1, y1, x2, y2):
     rect = Poppler.Rectangle()
     rect.x1 = x1
     rect.y1 = y1
@@ -90,114 +91,29 @@ def page_rectangle(x1, y1, x2, y2):
     return rect
 
 
-class PageView(Gtk.DrawingArea):
-    """One PDF page, with cached rendering and text selection."""
+class PageText:
+    """Lazily built text layout for one page, in PDF points."""
 
-    def __init__(self, page, window, index):
-        super().__init__()
+    __slots__ = ("page", "width", "height", "lines", "_probed")
+
+    def __init__(self, page):
         self.page = page
-        self.window = window
-        self.index = index
-        self.width_pt, self.height_pt = page.get_size()
-        self.zoom = 1.0
-        self.surface = None
-        self.selection_regions = []
-        self.selection_text = ""
-        self._lines = None
-        self._press_active = False
+        self.width, self.height = page.get_size()
+        self.lines = None
+        self._probed = False
 
-        self.get_style_context().add_class("page")
-        self.set_halign(Gtk.Align.CENTER)
-        self.set_valign(Gtk.Align.START)
-        self.add_events(
-            Gdk.EventMask.BUTTON_PRESS_MASK
-            | Gdk.EventMask.BUTTON_RELEASE_MASK
-            | Gdk.EventMask.POINTER_MOTION_MASK
-        )
-        self.connect("draw", self._on_draw)
-        self.connect("realize", self._on_realize)
-        self.connect("button-press-event", self._on_button_press)
-        self.connect("motion-notify-event", self._on_motion)
-        self.connect("button-release-event", self._on_button_release)
-        self.apply_zoom(1.0)
-
-    def apply_zoom(self, zoom):
-        self.zoom = zoom
-        self.set_size_request(
-            max(1, round(self.width_pt * zoom)),
-            max(1, round(self.height_pt * zoom)),
-        )
-        self.release()
-        self.queue_draw()
-
-    def release(self):
-        """Drop the rendered surface so memory stays flat on long documents."""
-        self.surface = None
-
-    def _on_realize(self, _widget):
-        try:
-            cursor = Gdk.Cursor.new_from_name(self.get_display(), "text")
-        except GLib.Error:
-            cursor = None
-        if cursor is not None:
-            self.get_window().set_cursor(cursor)
-
-    def _on_draw(self, _widget, cr):
-        width = max(1, self.get_allocated_width())
-        height = max(1, self.get_allocated_height())
-        factor = self.get_scale_factor()
-        target_w = max(1, round(width * factor))
-        target_h = max(1, round(height * factor))
-
-        if (
-            self.surface is None
-            or self.surface.get_width() != target_w
-            or self.surface.get_height() != target_h
-        ):
-            surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, target_w, target_h)
-            context = cairo.Context(surface)
-            context.set_source_rgb(1, 1, 1)
-            context.paint()
+    def has_text(self):
+        if not self._probed:
+            self._probed = True
             try:
-                context.save()
-                context.scale(
-                    target_w / max(1.0, self.width_pt),
-                    target_h / max(1.0, self.height_pt),
-                )
-                self.page.render(context)
-                context.restore()
+                ok, _rects = self.page.get_text_layout()
             except GLib.Error:
-                context.restore()
-            self.surface = surface
+                ok = False
+            self.has_text_value = ok
+        return self.has_text_value
 
-        cr.save()
-        cr.scale(1.0 / factor, 1.0 / factor)
-        cr.set_source_surface(self.surface, 0, 0)
-        cr.paint()
-        cr.restore()
-
-        if self.selection_regions:
-            cr.save()
-            cr.set_source_rgba(*SELECTION_COLOR)
-            for x, y, region_w, region_h in self.selection_regions:
-                cr.rectangle(x, y, region_w, region_h)
-            cr.fill()
-            cr.restore()
-        return False
-
-    # ------------------------------------------------------------- selection
-
-    def clear_selection(self):
-        if self.selection_regions or self.selection_text:
-            self.selection_regions = []
-            self.selection_text = ""
-            self.queue_draw()
-
-    def has_selection(self):
-        return bool(self.selection_text)
-
-    def _text_lines(self):
-        if self._lines is None:
+    def get_lines(self):
+        if self.lines is None:
             lines = []
             try:
                 ok, rectangles = self.page.get_text_layout()
@@ -228,141 +144,257 @@ class PageView(Gtk.DrawingArea):
                             }
                         )
                 lines.sort(key=lambda line: line["top"])
-            self._lines = lines
-        return self._lines
+            self.lines = lines
+        return self.lines
+
+    def line_text(self, line, x1=None, x2=None):
+        left = line["left"] if x1 is None else max(line["left"], min(x1, line["right"]))
+        right = line["right"] if x2 is None else max(line["left"], min(x2, line["right"]))
+        if right - left <= 0.1:
+            return "", None
+        rect = page_rect(left, line["top"] - 0.4, right, line["bottom"] + 0.4)
+        text = self.page.get_selected_text(Poppler.SelectionStyle.GLYPH, rect)
+        return text.strip("\n"), rect
 
     @staticmethod
-    def _nearest_line(lines, y):
+    def nearest_line(lines, y):
         for index, line in enumerate(lines):
             if line["top"] - 1 <= y <= line["bottom"] + 1:
                 return index
         return min(
             range(len(lines)),
-            key=lambda index: abs(
-                (lines[index]["top"] + lines[index]["bottom"]) / 2.0 - y
-            ),
+            key=lambda index: abs((lines[index]["top"] + lines[index]["bottom"]) / 2.0 - y),
         )
 
-    def _line_text(self, line, x1=None, x2=None):
-        left = line["left"] if x1 is None else max(line["left"], min(x1, line["right"]))
-        right = line["right"] if x2 is None else max(line["left"], min(x2, line["right"]))
-        if right - left <= 0.1:
-            return "", None
-        rect = page_rectangle(left, line["top"] - 0.4, right, line["bottom"] + 0.4)
-        text = self.page.get_selected_text(Poppler.SelectionStyle.GLYPH, rect)
-        return text.strip("\n"), rect
-
-    def _add_regions(self, rect):
-        region = self.page.get_selected_region(
-            self.zoom, Poppler.SelectionStyle.GLYPH, rect
-        )
-        for index in range(region.num_rectangles()):
-            region_rect = region.get_rectangle(index)
-            if region_rect.width > 0 and region_rect.height > 0:
-                self.selection_regions.append(
-                    (
-                        float(region_rect.x),
-                        float(region_rect.y),
-                        float(region_rect.width),
-                        float(region_rect.height),
-                    )
-                )
-
-    def select_linear(self, start, end):
-        """Select text from start to end, following lines instead of a box."""
-        self.clear_selection()
+    def select(self, start, end):
+        """Return (text, regions) for a selection in PDF points."""
         ax, ay = start
         fx, fy = end
-        ax = max(0.0, min(ax, self.width_pt))
-        fx = max(0.0, min(fx, self.width_pt))
-        ay = max(0.0, min(ay, self.height_pt))
-        fy = max(0.0, min(fy, self.height_pt))
-
+        ax = max(0.0, min(ax, self.width))
+        fx = max(0.0, min(fx, self.width))
+        ay = max(0.0, min(ay, self.height))
+        fy = max(0.0, min(fy, self.height))
         if (ay, ax) > (fy, fx):
             ax, ay, fx, fy = fx, fy, ax, ay
 
-        lines = self._text_lines()
+        lines = self.get_lines()
         if not lines:
-            rect = page_rectangle(min(ax, fx), min(ay, fy), max(ax, fx), max(ay, fy))
-            self.selection_text = self.page.get_selected_text(
-                Poppler.SelectionStyle.GLYPH, rect
-            ).strip("\n")
-            self._add_regions(rect)
-            self.queue_draw()
-            return self.selection_text
+            rect = page_rect(min(ax, fx), min(ay, fy), max(ax, fx), max(ay, fy))
+            text = self.page.get_selected_text(Poppler.SelectionStyle.GLYPH, rect)
+            return text.strip("\n"), [rect]
 
         first_top = lines[0]["top"]
         last_bottom = lines[-1]["bottom"]
-        if ay > last_bottom + 6:
-            return ""
-        if fy < first_top - 6:
-            return ""
+        if ay > last_bottom + 6 or fy < first_top - 6:
+            return "", []
         if ay < first_top:
-            ay = first_top
-            ax = lines[0]["left"]
+            ay, ax = first_top, lines[0]["left"]
         if fy > last_bottom:
-            fy = last_bottom
-            fx = lines[-1]["right"]
+            fy, fx = last_bottom, lines[-1]["right"]
 
-        first_line = self._nearest_line(lines, ay)
-        last_line = self._nearest_line(lines, fy)
+        first_line = self.nearest_line(lines, ay)
+        last_line = self.nearest_line(lines, fy)
         if last_line < first_line:
             first_line, last_line = last_line, first_line
 
         parts = []
+        regions = []
         for index in range(first_line, last_line + 1):
             line = lines[index]
             if first_line == last_line:
-                text, rect = self._line_text(line, min(ax, fx), max(ax, fx))
+                text, rect = self.line_text(line, min(ax, fx), max(ax, fx))
             elif index == first_line:
-                text, rect = self._line_text(line, ax, None)
+                text, rect = self.line_text(line, ax, None)
             elif index == last_line:
-                text, rect = self._line_text(line, None, fx)
+                text, rect = self.line_text(line, None, fx)
             else:
-                text, rect = self._line_text(line)
+                text, rect = self.line_text(line)
             if rect is not None:
-                self._add_regions(rect)
+                regions.append(rect)
             if text:
                 parts.append(text)
-
-        self.selection_text = "\n".join(parts).strip("\n")
-        self.queue_draw()
-        return self.selection_text
+        return "\n".join(parts).strip("\n"), regions
 
     def select_all(self):
-        self.clear_selection()
-        rect = page_rectangle(0, 0, self.width_pt, self.height_pt)
-        self.selection_text = self.page.get_selected_text(
-            Poppler.SelectionStyle.GLYPH, rect
-        ).strip("\n")
-        self._add_regions(rect)
-        self.queue_draw()
-        return self.selection_text
+        rect = page_rect(0, 0, self.width, self.height)
+        text = self.page.get_selected_text(Poppler.SelectionStyle.GLYPH, rect)
+        return text.strip("\n"), [rect]
 
-    # ---------------------------------------------------------------- events
+
+class Canvas(Gtk.DrawingArea):
+    """One widget for the whole document: draws visible pages only."""
+
+    def __init__(self, window):
+        super().__init__()
+        self.window = window
+        self.cache = OrderedDict()
+        self.cache_bytes = 0
+        self._cursor = None
+        self._over_page = False
+
+        self.set_redraw_on_allocate(False)
+        self.add_events(
+            Gdk.EventMask.BUTTON_PRESS_MASK
+            | Gdk.EventMask.BUTTON_RELEASE_MASK
+            | Gdk.EventMask.POINTER_MOTION_MASK
+            | Gdk.EventMask.SCROLL_MASK
+        )
+        self.connect("draw", self._on_draw)
+        self.connect("realize", self._on_realize)
+        self.connect("button-press-event", self._on_button_press)
+        self.connect("motion-notify-event", self._on_motion)
+        self.connect("button-release-event", self._on_button_release)
+
+    def _on_realize(self, _widget):
+        try:
+            self._cursor = Gdk.Cursor.new_from_name(self.get_display(), "text")
+        except GLib.Error:
+            self._cursor = None
+
+    def clear_cache(self):
+        self.cache.clear()
+        self.cache_bytes = 0
+
+    def _trim_cache(self, keep_first, keep_last):
+        for key in list(self.cache.keys()):
+            index = key[0]
+            if index < keep_first or index > keep_last:
+                surface, _w, _h = self.cache.pop(key)
+                self.cache_bytes -= surface.get_height() * surface.get_stride()
+        while self.cache_bytes > CACHE_BUDGET_BYTES and len(self.cache) > 1:
+            key = next(iter(self.cache))
+            surface, _w, _h = self.cache.pop(key)
+            self.cache_bytes -= surface.get_height() * surface.get_stride()
+
+    def _surface_for(self, index, width_px, height_px):
+        key = (index, width_px, height_px)
+        cached = self.cache.get(key)
+        if cached is not None:
+            self.cache.move_to_end(key)
+            return cached[0]
+
+        surface = cairo.ImageSurface(cairo.FORMAT_RGB24, width_px, height_px)
+        context = cairo.Context(surface)
+        context.set_source_rgb(1, 1, 1)
+        context.paint()
+
+        page = self.window.text_pages[index]
+        # Render at a bounded resolution; cairo scales the result up if needed.
+        budget = MAX_PAGE_PIXELS / float(max(1, width_px * height_px))
+        render_scale = 1.0 if budget >= 1.0 else budget ** 0.5
+        if render_scale < 1.0:
+            context.scale(render_scale, render_scale)
+        context.scale(width_px / page.width, height_px / page.height)
+        try:
+            page.page.render(context)
+        except GLib.Error:
+            pass
+
+        self.cache[key] = (surface, width_px, height_px)
+        self.cache_bytes += surface.get_height() * surface.get_stride()
+        return surface
+
+    def _on_draw(self, _widget, cr):
+        win = self.window
+        if not win.text_pages:
+            return False
+
+        scale = self.get_scale_factor()
+        top = win.adjustment.get_value()
+        height = self.get_allocated_height()
+        width = self.get_allocated_width()
+        content_w = win.content_width
+        zoom = win.zoom
+
+        first = win.page_at_or_near(top)
+        last = win.page_at_or_near(top + height + PAGE_SPACING)
+
+        cr.set_source_rgb(*win.page_color)
+        cr.paint()
+
+        for index in range(first, last + 1):
+            page = win.text_pages[index]
+            page_w = page.width * zoom
+            page_h = page.height * zoom
+            y = win.offsets[index] - top
+            x = PAGE_MARGIN + (content_w - 2 * PAGE_MARGIN - page_w) / 2.0
+
+            cr.set_source_rgba(0, 0, 0, 0.28)
+            cr.rectangle(x + 1.5, y + 2.5, page_w, page_h)
+            cr.fill()
+
+            cr.set_source_rgb(1, 1, 1)
+            cr.rectangle(x, y, page_w, page_h)
+            cr.fill()
+
+            width_px = max(1, round(page_w * scale))
+            height_px = max(1, round(page_h * scale))
+            surface = self._surface_for(index, width_px, height_px)
+
+            cr.save()
+            cr.rectangle(x, y, page_w, page_h)
+            cr.clip()
+            cr.translate(x, y)
+            cr.scale(page_w / surface.get_width(), page_h / surface.get_height())
+            cr.set_source_surface(surface, 0, 0)
+            cr.paint()
+            cr.restore()
+
+            regions = win.selection_regions.get(index)
+            if regions:
+                cr.save()
+                cr.set_source_rgba(*SELECTION_COLOR)
+                for region in regions:
+                    cr.rectangle(
+                        x + region.x1 * zoom,
+                        y + region.y1 * zoom,
+                        (region.x2 - region.x1) * zoom,
+                        (region.y2 - region.y1) * zoom,
+                    )
+                cr.fill()
+                cr.restore()
+
+        win.maybe_trim_cache(first, last)
+        return False
 
     def _on_button_press(self, _widget, event):
         if event.button == 3:
-            self.window.show_page_menu(self, event)
-            return True
+            win = self.window
+            index = win.page_at(event.y)
+            if index is not None:
+                win.show_page_menu(event)
+                return True
+            return False
         if event.button != 1:
             return False
-        self._press_active = True
-        self.window.start_selection(
-            self.index, event.x / self.zoom, event.y / self.zoom
-        )
+        win = self.window
+        point = win.point_at(event.x, event.y)
+        if point is None:
+            return False
+        win.start_selection(point)
         return True
 
     def _on_motion(self, _widget, event):
-        if not self._press_active:
-            return False
-        self.window.update_selection(self.index, event.x, event.y)
-        return True
+        win = self.window
+        if win.selecting:
+            point = win.point_at(event.x, event.y)
+            if point is not None:
+                win.update_selection(point)
+            return True
+
+        over = win.page_at(event.y) is not None
+        if over != self._over_page:
+            self._over_page = over
+            if self._cursor is not None:
+                self.get_window().set_cursor(self._cursor if over else None)
+        return False
 
     def _on_button_release(self, _widget, event):
-        if event.button != 1 or not self._press_active:
+        if event.button != 1 or not self.window.selecting:
             return False
-        self._press_active = False
+        point = self.window.point_at(event.x, event.y)
+        if point is not None:
+            self.window.update_selection(point)
         self.window.finish_selection()
         return True
 
@@ -370,28 +402,38 @@ class PageView(Gtk.DrawingArea):
 class LightPdfWindow(Gtk.ApplicationWindow):
     def __init__(self, application):
         super().__init__(application=application)
-        self.set_default_size(940, 780)
+        self.set_default_size(980, 800)
         self.set_position(Gtk.WindowPosition.CENTER)
 
         self.document = None
-        self.pages = []
+        self.text_pages = []
         self.zoom = 1.0
         self.fit_mode = "width"
         self.max_page_width = 595.0
         self.max_page_height = 842.0
         self.current_page = 0
         self.open_path = None
+        self.page_color = (0.929, 0.918, 0.898)
+
+        self.offsets = []
+        self.content_width = 0
+        self.total_height = 0
+        self.page_heights = []
+
         self._pending_path = None
         self._updating_page = False
         self._scroll_idle = 0
         self._resize_id = 0
         self._fit_attempts = 0
-        self._selecting = False
-        self._selection_anchor = None
-        self._selection_focus = None
-        self._selection_text = ""
-        self._selection_pages = []
-        self._context_menu = None
+        self._anchor = None
+
+        self.selecting = False
+        self._sel_anchor = None
+        self._sel_focus = None
+        self._sel_text = ""
+        self._bulk_selection = False
+        self.selection_regions = {}
+        self._trim_idle = 0
 
         self._build_header()
         self._build_content()
@@ -427,7 +469,7 @@ class LightPdfWindow(Gtk.ApplicationWindow):
 
         self.filename_label = Gtk.Label(label=APP_NAME)
         self.filename_label.set_ellipsize(Pango.EllipsizeMode.MIDDLE)
-        self.filename_label.set_max_width_chars(28)
+        self.filename_label.set_max_width_chars(26)
         self.filename_label.set_xalign(0.0)
         self.filename_label.get_style_context().add_class("title")
         self.filename_label.set_tooltip_text(APP_NAME)
@@ -515,22 +557,21 @@ class LightPdfWindow(Gtk.ApplicationWindow):
 
     def _build_content(self):
         self.stack = Gtk.Stack()
-        self.stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
-        self.stack.set_transition_duration(120)
+        self.stack.set_transition_type(Gtk.StackTransitionType.NONE)
         self.add(self.stack)
 
         self.empty_page = self._build_empty_page()
         self.loading_page = self._build_loading_page()
+
         self.scrolled = Gtk.ScrolledWindow()
         self.scrolled.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
         self.scrolled.get_style_context().add_class("reader-canvas")
         self.scrolled.connect("size-allocate", self._on_viewport_resize)
         self.scrolled.connect("scroll-event", self._on_scroll_event)
 
-        self.page_box = Gtk.Box(
-            orientation=Gtk.Orientation.VERTICAL, spacing=PAGE_SPACING, margin=PAGE_MARGIN
-        )
-        self.scrolled.add(self.page_box)
+        self.canvas = Canvas(self)
+        self.canvas.get_style_context().add_class("reader-canvas")
+        self.scrolled.add(self.canvas)
         self.adjustment = self.scrolled.get_vadjustment()
         self.adjustment.connect("value-changed", self._on_scroll)
 
@@ -659,8 +700,7 @@ class LightPdfWindow(Gtk.ApplicationWindow):
                 document = Poppler.Document.new_from_file(uri, password)
                 break
             except GLib.Error as error:
-                encrypted = error.code == Poppler.Error.ENCRYPTED
-                if encrypted:
+                if error.code == Poppler.Error.ENCRYPTED:
                     password = self._prompt_password(path)
                     if password is None:
                         break
@@ -692,11 +732,7 @@ class LightPdfWindow(Gtk.ApplicationWindow):
             self.stack.set_visible_child(self.empty_page)
 
     def _prompt_password(self, path):
-        dialog = Gtk.Dialog(
-            title="Password required",
-            transient_for=self,
-            modal=True,
-        )
+        dialog = Gtk.Dialog(title="Password required", transient_for=self, modal=True)
         dialog.add_buttons(
             "Cancel", Gtk.ResponseType.CANCEL, "Open", Gtk.ResponseType.ACCEPT
         )
@@ -732,9 +768,7 @@ class LightPdfWindow(Gtk.ApplicationWindow):
 
     def _set_document(self, document, path):
         self._clear_selection()
-        self._selecting = False
-        self._selection_anchor = None
-        self._selection_focus = None
+        self.selecting = False
 
         self.document = document
         self.open_path = path
@@ -742,39 +776,38 @@ class LightPdfWindow(Gtk.ApplicationWindow):
         self.fit_mode = "width"
         self.zoom = 1.0
         self._fit_attempts = 0
+        self._anchor = None
 
-        for child in self.page_box.get_children():
-            child.destroy()
-        self.pages = []
-
-        page_count = document.get_n_pages()
+        self.text_pages = []
         widths = []
         heights = []
-        for index in range(page_count):
-            page = document.get_page(index)
-            view = PageView(page, self, index)
-            widths.append(view.width_pt)
-            heights.append(view.height_pt)
-            self.pages.append(view)
-            self.page_box.pack_start(view, False, False, 0)
+        for index in range(document.get_n_pages()):
+            page = PageText(document.get_page(index))
+            self.text_pages.append(page)
+            widths.append(page.width)
+            heights.append(page.height)
 
         self.max_page_width = max(widths) if widths else 595.0
         self.max_page_height = max(heights) if heights else 842.0
 
-        self.page_box.show_all()
-        self.page_spin.set_range(1, page_count)
+        self.page_spin.set_range(1, len(self.text_pages))
         self._updating_page = True
         self.page_spin.set_value(1)
         self._updating_page = False
-        self.page_total.set_text("/ %d" % page_count)
+        self.page_total.set_text("/ %d" % len(self.text_pages))
         self._set_controls_sensitive(True)
         self._set_controls_visible(True)
         self.spinner.stop()
         self.stack.set_visible_child(self.scrolled)
-        self.header.set_title(os.path.basename(path) or APP_NAME)
-        self.set_title(os.path.basename(path) or APP_NAME)
-        self.filename_label.set_text(os.path.basename(path) or APP_NAME)
+
+        name = os.path.basename(path) or APP_NAME
+        self.header.set_title(name)
+        self.set_title(name)
+        self.filename_label.set_text(name)
         self.filename_label.set_tooltip_text(path)
+
+        self.canvas.clear_cache()
+        self._relayout()
         self.adjustment.set_value(0)
         self._update_zoom_label()
         GLib.idle_add(self._apply_fit)
@@ -793,184 +826,228 @@ class LightPdfWindow(Gtk.ApplicationWindow):
         dialog.run()
         dialog.destroy()
 
+    # --------------------------------------------------------------- layout
+
+    def _relayout(self):
+        zoom = self.zoom
+        heights = [page.height * zoom for page in self.text_pages]
+        self.page_heights = heights
+
+        offsets = []
+        y = PAGE_MARGIN
+        for height in heights:
+            offsets.append(y)
+            y += height + PAGE_SPACING
+        self.offsets = offsets
+        self.total_height = max(1, y - PAGE_SPACING + PAGE_MARGIN)
+
+        widest = max((page.width for page in self.text_pages), default=595.0)
+        self.content_width = max(1, round(widest * zoom + 2 * PAGE_MARGIN))
+
+        self.canvas.set_size_request(self.content_width, int(self.total_height))
+        self.canvas.queue_resize()
+
+    def page_at(self, y):
+        """Index of the page at a document y coordinate, or None in a gap."""
+        if not self.offsets:
+            return None
+        if y < PAGE_MARGIN or y > self.total_height - PAGE_MARGIN:
+            return None
+        lo, hi = 0, len(self.offsets) - 1
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            top = self.offsets[mid]
+            bottom = top + self.page_heights[mid]
+            if y < top:
+                hi = mid - 1
+            elif y > bottom:
+                lo = mid + 1
+            else:
+                return mid
+        return None
+
+    def page_at_or_near(self, y):
+        index = self.page_at(y)
+        if index is not None:
+            return index
+        if not self.offsets:
+            return 0
+        # Binary search for the closest page centre.
+        lo, hi = 0, len(self.offsets) - 1
+        best = 0
+        best_distance = None
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            centre = self.offsets[mid] + self.page_heights[mid] / 2.0
+            distance = abs(y - centre)
+            if best_distance is None or distance < best_distance:
+                best, best_distance = mid, distance
+            if y < centre:
+                hi = mid - 1
+            else:
+                lo = mid + 1
+        return best
+
+    def point_at(self, x, y):
+        """Widget coordinates to (page index, page x, page y) in PDF points."""
+        index = self.page_at_or_near(y)
+        page = self.text_pages[index]
+        top = self.offsets[index]
+        local_y = y - top
+        local_y = max(0.0, min(local_y, page.height * self.zoom))
+        left = PAGE_MARGIN + (
+            self.content_width - 2 * PAGE_MARGIN - page.width * self.zoom
+        ) / 2.0
+        local_x = max(0.0, min(x - left, page.width * self.zoom))
+        return index, local_x / self.zoom, local_y / self.zoom
+
+    def maybe_trim_cache(self, first, last):
+        if self._trim_idle:
+            return
+        self._trim_idle = GLib.idle_add(self._trim_cache, first, last)
+
+    def _trim_cache(self, first, last):
+        self._trim_idle = 0
+        self.canvas._trim_cache(max(0, first - KEEP_PAGES), last + KEEP_PAGES)
+        return False
+
     # ------------------------------------------------------------- selection
 
-    def start_selection(self, page_index, x, y):
+    def start_selection(self, point):
         self._clear_selection()
-        point = (page_index, x, y)
-        self._selection_anchor = point
-        self._selection_focus = point
-        self._selecting = True
+        self._sel_anchor = point
+        self._sel_focus = point
+        self.selecting = True
 
-    def update_selection(self, source_index, x, y):
-        if not self._selecting:
+    def update_selection(self, point):
+        if not self.selecting:
             return
-        point = self._map_selection_point(source_index, x, y)
-        if point is None:
-            return
-        self._selection_focus = point
+        self._sel_focus = point
         self._compute_selection()
 
     def finish_selection(self):
-        self._selecting = False
-        if self._selection_text:
-            self._set_primary_selection(self._selection_text)
-
-    def _map_selection_point(self, source_index, x, y):
-        if not self.pages:
-            return None
-        source = self.pages[source_index]
-        source_alloc = source.get_allocation()
-        global_x = source_alloc.x + x
-        global_y = source_alloc.y + y
-
-        target = source
-        local_y = y
-        first_alloc = self.pages[0].get_allocation()
-        if global_y < first_alloc.y:
-            target = self.pages[0]
-            local_y = 0.0
-        else:
-            found = False
-            for page in self.pages:
-                alloc = page.get_allocation()
-                if alloc.height <= 0:
-                    continue
-                if alloc.y <= global_y <= alloc.y + alloc.height:
-                    target = page
-                    local_y = global_y - alloc.y
-                    found = True
-                    break
-            if not found:
-                previous = self.pages[0]
-                for page in self.pages:
-                    alloc = page.get_allocation()
-                    if global_y < alloc.y:
-                        previous_alloc = previous.get_allocation()
-                        previous_gap = global_y - (
-                            previous_alloc.y + previous_alloc.height
-                        )
-                        next_gap = alloc.y - global_y
-                        if previous_gap <= next_gap:
-                            target = previous
-                            local_y = previous_alloc.height
-                        else:
-                            target = page
-                            local_y = 0.0
-                        found = True
-                        break
-                    previous = page
-                if not found:
-                    target = self.pages[-1]
-                    local_y = target.get_allocation().height
-
-        local_x = global_x - target.get_allocation().x
-        local_x = max(0.0, min(local_x, target.get_allocated_width()))
-        local_y = max(0.0, min(local_y, target.get_allocated_height()))
-        return (target.index, local_x / self.zoom, local_y / self.zoom)
+        self.selecting = False
+        if self._sel_text:
+            self._set_primary(self._sel_text)
 
     def _compute_selection(self):
-        if not self._selection_anchor or not self._selection_focus:
+        if self._sel_anchor is None or self._sel_focus is None:
             return
-        for index in self._selection_pages:
-            if 0 <= index < len(self.pages):
-                self.pages[index].clear_selection()
-        self._selection_pages = []
-        self._selection_text = ""
+        self.selection_regions = {}
+        self._sel_text = ""
 
-        a_page, ax, ay = self._selection_anchor
-        f_page, fx, fy = self._selection_focus
+        a_page, ax, ay = self._sel_anchor
+        f_page, fx, fy = self._sel_focus
         if a_page > f_page:
             a_page, f_page = f_page, a_page
             ax, ay, fx, fy = fx, fy, ax, ay
 
+        texts = []
         if a_page == f_page:
-            page = self.pages[a_page]
-            self._selection_text = page.select_linear((ax, ay), (fx, fy))
-            self._selection_pages = [a_page]
-        else:
-            texts = []
-            start_page = self.pages[a_page]
-            text = start_page.select_linear(
-                (ax, ay), (start_page.width_pt, start_page.height_pt)
-            )
+            text, regions = self.text_pages[a_page].select((ax, ay), (fx, fy))
+            if regions:
+                self.selection_regions[a_page] = regions
             if text:
                 texts.append(text)
-            self._selection_pages.append(a_page)
+        else:
+            start = self.text_pages[a_page]
+            text, regions = start.select((ax, ay), (start.width, start.height))
+            if regions:
+                self.selection_regions[a_page] = regions
+            if text:
+                texts.append(text)
 
-            for index in range(a_page + 1, f_page):
-                page = self.pages[index]
-                text = page.select_all()
+            # Only fully covered pages need work; skip the bulk when the
+            # range is large and the caller just wants the endpoints.
+            middle = range(a_page + 1, f_page)
+            if len(middle) > 40:
+                self._bulk_selection = True
+            else:
+                self._bulk_selection = False
+                for index in middle:
+                    text, regions = self.text_pages[index].select_all()
+                    if regions:
+                        self.selection_regions[index] = regions
+                    if text:
+                        texts.append(text)
+
+            end = self.text_pages[f_page]
+            text, regions = end.select((0.0, 0.0), (fx, fy))
+            if regions:
+                self.selection_regions[f_page] = regions
+
+            if self._bulk_selection:
                 if text:
                     texts.append(text)
-                self._selection_pages.append(index)
+                self._sel_text = self._bulk_text(a_page, f_page, texts)
+            else:
+                if text:
+                    texts.append(text)
+                self._sel_text = "\n".join(texts).strip("\n")
+        self.canvas.queue_draw()
 
-            end_page = self.pages[f_page]
-            text = end_page.select_linear((0.0, 0.0), (fx, fy))
+    def _bulk_text(self, first, last, head_texts):
+        """Build the text of a large page range with one call per page."""
+        parts = list(head_texts)
+        for index in range(first + 1, last):
+            page = self.text_pages[index]
+            rect = page_rect(0, 0, page.width, page.height)
+            try:
+                text = page.page.get_selected_text(
+                    Poppler.SelectionStyle.GLYPH, rect
+                ).strip("\n")
+            except GLib.Error:
+                continue
             if text:
-                texts.append(text)
-            self._selection_pages.append(f_page)
-
-            self._selection_text = "\n".join(texts).strip("\n")
+                parts.append(text)
+        return "\n".join(p for p in parts if p).strip("\n")
 
     def _clear_selection(self):
-        for index in self._selection_pages:
-            if 0 <= index < len(self.pages):
-                self.pages[index].clear_selection()
-        self._selection_pages = []
-        self._selection_text = ""
-
-    def _refresh_selection(self):
-        if self._selection_pages and self._selection_anchor and self._selection_focus:
-            self._compute_selection()
+        if self.selection_regions:
+            self.selection_regions = {}
+            self.canvas.queue_draw()
+        self._sel_text = ""
+        self._sel_anchor = None
+        self._sel_focus = None
 
     def select_all(self):
-        if not self.pages:
+        if not self.text_pages:
             return
-        self._selecting = False
-        last = len(self.pages) - 1
-        self._selection_anchor = (0, 0.0, 0.0)
-        self._selection_focus = (
-            last,
-            self.pages[last].width_pt,
-            self.pages[last].height_pt,
-        )
+        self.selecting = False
+        last = len(self.text_pages) - 1
+        last_page = self.text_pages[last]
+        self._sel_anchor = (0, 0.0, 0.0)
+        self._sel_focus = (last, last_page.width, last_page.height)
         self._compute_selection()
-        if self._selection_text:
-            self._set_primary_selection(self._selection_text)
+        if self._sel_text:
+            self._set_primary(self._sel_text)
 
     def copy_selection(self):
-        if not self._selection_text:
+        if not self._sel_text:
             return
         clipboard = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
-        clipboard.set_text(self._selection_text, -1)
+        clipboard.set_text(self._sel_text, -1)
         clipboard.store()
 
-    def _set_primary_selection(self, text):
-        clipboard = Gtk.Clipboard.get(Gdk.SELECTION_PRIMARY)
-        clipboard.set_text(text, -1)
+    def _set_primary(self, text):
+        Gtk.Clipboard.get(Gdk.SELECTION_PRIMARY).set_text(text, -1)
 
-    def show_page_menu(self, page, event):
+    def show_page_menu(self, event):
         menu = Gtk.Menu()
         copy_item = Gtk.MenuItem(label="Copy")
-        copy_item.set_sensitive(bool(self._selection_text))
+        copy_item.set_sensitive(bool(self._sel_text))
         copy_item.connect("activate", lambda _item: self.copy_selection())
         select_item = Gtk.MenuItem(label="Select All")
         select_item.connect("activate", lambda _item: self.select_all())
         menu.append(copy_item)
         menu.append(select_item)
         menu.show_all()
-        menu.connect("hide", self._on_context_menu_hide)
-        self._context_menu = menu
         menu.popup_at_pointer(event)
-
-    def _on_context_menu_hide(self, _menu):
-        self._context_menu = None
 
     # ----------------------------------------------------------------- zoom
 
     def _on_zoom_preset(self, _button, mode):
-        if not self.pages:
+        if not self.text_pages:
             return
         self.zoom_menu.get_popover().popdown()
         if mode == "width":
@@ -984,7 +1061,7 @@ class LightPdfWindow(Gtk.ApplicationWindow):
             self.set_zoom(float(mode) / 100.0)
 
     def _apply_fit(self, *_args):
-        if not self.pages:
+        if not self.text_pages:
             return False
         viewport = self.scrolled.get_child()
         width = viewport.get_allocated_width() if viewport is not None else 0
@@ -998,18 +1075,15 @@ class LightPdfWindow(Gtk.ApplicationWindow):
 
         available_w = max(120.0, width - 2 * PAGE_MARGIN - 2)
         available_h = max(120.0, height - 2 * PAGE_MARGIN - 2)
-        width_scale = available_w / self.max_page_width
+        target = available_w / self.max_page_width
         if self.fit_mode == "page":
-            height_scale = available_h / self.max_page_height
-            target = min(width_scale, height_scale)
-        else:
-            target = width_scale
+            target = min(target, available_h / self.max_page_height)
         target = max(MIN_ZOOM, min(MAX_ZOOM, target))
         self.set_zoom(target, self.fit_mode)
         return False
 
     def set_zoom(self, zoom, fit_mode=None):
-        if not self.pages:
+        if not self.text_pages:
             return
         zoom = max(MIN_ZOOM, min(MAX_ZOOM, zoom))
         if fit_mode is not None:
@@ -1020,18 +1094,17 @@ class LightPdfWindow(Gtk.ApplicationWindow):
         elif self.fit_mode in ("width", "page"):
             self.fit_mode = "custom"
 
-        anchor = self._anchor()
+        anchor = self._anchor
         self.zoom = zoom
-        for page in self.pages:
-            page.apply_zoom(zoom)
-        self._refresh_selection()
+        self.canvas.clear_cache()
+        self._relayout()
         self._update_zoom_label()
-        self.page_box.queue_resize()
-        GLib.idle_add(self._restore_anchor, anchor, 0)
+        if anchor is not None:
+            GLib.idle_add(self._restore_anchor, anchor, 0)
         GLib.idle_add(self._refresh_current_page)
 
     def zoom_by(self, factor):
-        if not self.pages:
+        if not self.text_pages:
             return
         self.set_zoom(self.zoom * factor)
 
@@ -1044,108 +1117,67 @@ class LightPdfWindow(Gtk.ApplicationWindow):
             text = "%d%%" % round(self.zoom * 100)
         self.zoom_label.set_text(text)
 
-    def _anchor(self):
-        value = self.adjustment.get_value()
-        for index, page in enumerate(self.pages):
-            allocation = page.get_allocation()
-            if allocation.height <= 0:
-                continue
-            if allocation.y <= value < allocation.y + allocation.height:
-                ratio = (value - allocation.y) / allocation.height
-                return index, max(0.0, min(1.0, ratio))
-        return 0, 0.0
-
     def _restore_anchor(self, anchor, attempt):
-        if not self.pages:
+        if not self.offsets:
             return False
         index, ratio = anchor
-        index = max(0, min(index, len(self.pages) - 1))
-        page = self.pages[index]
-        allocation = page.get_allocation()
-        expected = round(page.height_pt * self.zoom)
-        if abs(allocation.height - expected) > 2 and attempt < 8:
-            GLib.timeout_add(20, self._restore_anchor, anchor, attempt + 1)
-            return False
-        target = allocation.y + ratio * max(1, allocation.height)
+        index = max(0, min(index, len(self.offsets) - 1))
+        expected = self.page_heights[index]
+        target = self.offsets[index] + ratio * max(1.0, expected)
         self.adjustment.set_value(max(0.0, target - PAGE_MARGIN))
+        self._anchor = None
         return False
 
     # ------------------------------------------------------------- scrolling
 
     def _on_viewport_resize(self, _widget, _allocation):
-        if not self.pages or self.fit_mode not in ("width", "page"):
+        if not self.text_pages:
             return
         if self._resize_id:
             GLib.source_remove(self._resize_id)
-        self._resize_id = GLib.timeout_add(140, self._refit)
+        self._resize_id = GLib.timeout_add(160, self._refit)
 
     def _refit(self):
         self._resize_id = 0
-        if self.pages and self.fit_mode in ("width", "page"):
+        if self.text_pages and self.fit_mode in ("width", "page"):
             self._apply_fit()
         return False
 
     def _on_scroll(self, _adjustment):
+        self._anchor = self._capture_anchor()
         if self._scroll_idle:
             return
         self._scroll_idle = GLib.idle_add(self._scroll_settled)
 
+    def _capture_anchor(self):
+        value = self.adjustment.get_value()
+        for index, top in enumerate(self.offsets):
+            height = self.page_heights[index]
+            if top <= value < top + height:
+                return index, (value - top) / max(1.0, height)
+        return 0, 0.0
+
     def _scroll_settled(self):
         self._scroll_idle = 0
-        if not self.pages:
+        if not self.text_pages:
             return False
         self._refresh_current_page()
-        self._release_far_pages()
+        self.canvas.queue_draw()
         return False
 
-    def _visible_range(self):
-        top = self.adjustment.get_value()
-        bottom = top + self.adjustment.get_page_size()
-        first = 0
-        last = len(self.pages) - 1
-        for index, page in enumerate(self.pages):
-            allocation = page.get_allocation()
-            if allocation.y + allocation.height >= top:
-                first = index
-                break
-        for index, page in enumerate(self.pages):
-            allocation = page.get_allocation()
-            if allocation.y > bottom:
-                last = max(first, index - 1)
-                break
-        return first, last
-
     def _refresh_current_page(self):
-        if not self.pages:
+        if not self.text_pages:
             return
-        first, last = self._visible_range()
-        if first == last:
-            index = first
-        else:
-            middle = self.adjustment.get_value() + self.adjustment.get_page_size() * 0.4
-            index = first
-            for candidate in range(first, last + 1):
-                allocation = self.pages[candidate].get_allocation()
-                if allocation.y <= middle:
-                    index = candidate
-                else:
-                    break
+        middle = self.adjustment.get_value() + self.adjustment.get_page_size() * 0.4
+        index = self.page_at_or_near(middle)
         self.current_page = index
         if int(self.page_spin.get_value()) != index + 1:
             self._updating_page = True
             self.page_spin.set_value(index + 1)
             self._updating_page = False
 
-    def _release_far_pages(self):
-        first, last = self._visible_range()
-        keep_first = max(0, first - 3)
-        keep_last = min(len(self.pages) - 1, last + 3)
-        for index, page in enumerate(self.pages):
-            if index < keep_first or index > keep_last:
-                page.release()
-
     def _on_scroll_event(self, _widget, event):
-        if not self.pages:
+        if not self.text_pages:
             return False
         if not (event.state & Gdk.ModifierType.CONTROL_MASK):
             return False
@@ -1161,16 +1193,15 @@ class LightPdfWindow(Gtk.ApplicationWindow):
         return True
 
     def _on_page_spin_changed(self, spin):
-        if self._updating_page or not self.pages:
+        if self._updating_page or not self.text_pages:
             return
         self.go_to_page(int(spin.get_value()) - 1)
 
     def go_to_page(self, index):
-        if not self.pages:
+        if not self.text_pages:
             return
-        index = max(0, min(index, len(self.pages) - 1))
-        allocation = self.pages[index].get_allocation()
-        self.adjustment.set_value(max(0.0, allocation.y - PAGE_MARGIN))
+        index = max(0, min(index, len(self.text_pages) - 1))
+        self.adjustment.set_value(max(0.0, self.offsets[index] - PAGE_MARGIN))
         self.current_page = index
         if int(self.page_spin.get_value()) != index + 1:
             self._updating_page = True
@@ -1202,14 +1233,12 @@ class LightPdfWindow(Gtk.ApplicationWindow):
         if control and key.lower() == "q":
             self.close()
             return True
-        if control and key.lower() == "c":
-            if self._selection_text:
-                self.copy_selection()
-                return True
-        if control and key.lower() == "a":
-            if self.pages:
-                self.select_all()
-                return True
+        if control and key.lower() == "c" and self._sel_text:
+            self.copy_selection()
+            return True
+        if control and key.lower() == "a" and self.text_pages:
+            self.select_all()
+            return True
         if control and key in ("equal", "plus", "KP_Add"):
             self.zoom_by(1.25)
             return True
@@ -1217,24 +1246,27 @@ class LightPdfWindow(Gtk.ApplicationWindow):
             self.zoom_by(0.8)
             return True
         if control and key in ("0", "KP_0"):
-            if self.pages:
+            if self.text_pages:
                 self.set_zoom(1.0, "custom")
             return True
         if key == "F11":
-            if self.is_maximized():
-                self.unmaximize()
-            self.fullscreen() if not self._is_fullscreen() else self.unfullscreen()
+            if self._is_fullscreen():
+                self.unfullscreen()
+            else:
+                if self.is_maximized():
+                    self.unmaximize()
+                self.fullscreen()
             return True
         if key == "Escape" and self._is_fullscreen():
             self.unfullscreen()
             return True
-        if control and key == "Home" and self.pages:
+        if control and key == "Home" and self.text_pages:
             self.go_to_page(0)
             return True
-        if control and key == "End" and self.pages:
-            self.go_to_page(len(self.pages) - 1)
+        if control and key == "End" and self.text_pages:
+            self.go_to_page(len(self.text_pages) - 1)
             return True
-        if not control and self.pages:
+        if not control and self.text_pages:
             page_step = max(80.0, self.adjustment.get_page_size() * 0.9)
             if key in ("Page_Down", "space") and not shift:
                 self.scroll_by(page_step)

@@ -1,5 +1,5 @@
 Name:           light-pdf
-Version:        1.0.0
+Version:        1.1.0
 Release:        1%{?dist}
 Summary:        Small PDF reader with text selection
 License:        MIT
@@ -36,5 +36,5 @@ done
 %doc README.md LICENSE
 
 %changelog
-* Sun Nov 29 2026 Hank Tan <tanhank.dev@gmail.com> - 1.0.0-1
+* Sun Nov 29 2026 Hank Tan <tanhank.dev@gmail.com> - 1.1.0-1
 - Initial release

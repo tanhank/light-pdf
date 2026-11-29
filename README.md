@@ -1,79 +1,84 @@
-# Light-PDF
+# Light‑PDF
 
-A small PDF reader for Linux, built with GTK 3 and Poppler.
+[![Version](https://img.shields.io/badge/version-1.1.0-blue.svg)](https://github.com/tanhank/light-pdf/releases/tag/v1.1.0)
+[![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
-![Light-PDF showing selected text](docs/screenshot.png)
+Light‑PDF is a minimal, high‑performance PDF reader for Linux built with GTK 3 and Poppler. It focuses on fast rendering, reliable text selection, and a clean native look that follows the system theme.
+
+---
+
+## Screenshot
+
+![](docs/screenshot.png)
+
+---
 
 ## Features
 
-- Continuous scrolling through every page.
-- Fit width and fit page zoom, plus 100%, 125%, 150%, and 200% presets.
-- Page number entry for quick jumps.
-- Drag to select text on a page, or drag across page breaks to select a range.
-- Copy with `Ctrl+C`, select the whole document with `Ctrl+A`, or use the right-click menu.
-- Copying places text on both the clipboard and the primary selection.
-- Opens password-protected PDFs.
-- Accepts a file argument, a desktop drop, or the Open dialog.
-- Follows the system GTK theme. Pages stay white in dark themes.
-- Fullscreen reading with `F11`.
+- Continuous scrolling with smooth paging.
+- Fit‑width / fit‑page zoom presets (100 % · 125 % · 150 % · 200 %).
+- Page‑number entry for quick navigation.
+- Drag‑to‑select text across page breaks, with copy to clipboard (primary & secondary).
+- Password‑protected PDF support.
+- Opens files via command line, desktop drop, or file‑open dialog.
+- Full‑screen mode (`F11`).
 
-## Install
+---
 
-### Fedora and RHEL family
+## Installation
 
+### From the pre‑built packages
+
+#### Fedora / RHEL
 ```bash
-sudo dnf install ./dist/light-pdf-*.rpm
+sudo dnf install ./dist/light-pdf-1.1.0-1.fc45.noarch.rpm
+```
+#### Debian / Ubuntu
+```bash
+sudo apt install ./dist/light-pdf_1.1.0_all.deb
 ```
 
-### Debian and Ubuntu family
-
+### From source
 ```bash
-sudo apt install ./dist/light-pdf_*.deb
+# Install runtime dependencies
+sudo dnf install python3-gobject gtk3 poppler-glib   # Fedora
+# or
+sudo apt install python3-gi gir1.2-gtk-3.0 gir1.2-poppler-0.18   # Debian
+
+# Run the application
+python3 src/light_pdf.py /path/to/file.pdf
 ```
 
-Runtime dependencies are `python3-gobject`, `gtk3`, and `poppler-glib` on Fedora, or `python3-gi`, `gir1.2-gtk-3.0`, and `gir1.2-poppler-0.18` on Debian.
+---
 
-## Run from source
+## Usage tips
 
-```bash
-sudo dnf install python3-gobject gtk3 poppler-glib
-python3 src/light_pdf.py /path/to/document.pdf
-```
+- **Zoom**: `Ctrl++` / `Ctrl+-` or use the zoom buttons.
+- **Navigation**: `Page Down` / `Space` (next), `Page Up` / `Shift+Space` (previous).
+- **Select all**: `Ctrl+A`.
+- **Copy**: `Ctrl+C` copies both the primary selection and clipboard.
+- **Fullscreen**: `F11`.
 
-## Keyboard and mouse
+---
 
-| Action | Shortcut |
-| --- | --- |
-| Open a PDF | `Ctrl+O` |
-| Select text | Drag across a page |
-| Copy selected text | `Ctrl+C` |
-| Select all text | `Ctrl+A` |
-| Zoom in | `Ctrl++` |
-| Zoom out | `Ctrl+-` |
-| Reset zoom to 100% | `Ctrl+0` |
-| Next page | `Page Down` or `Space` |
-| Previous page | `Page Up` or `Shift+Space` |
-| First page | `Ctrl+Home` |
-| Last page | `Ctrl+End` |
-| Fullscreen | `F11` |
-| Quit | `Ctrl+Q` |
+## Logo & icons
 
-Right-click a page for Copy and Select All. Hold `Ctrl` while scrolling to zoom.
+The application icon `io.github.tanhank.LightPdf.png` is provided in multiple sizes under `data/icons/hicolor/*/apps/`. They are installed automatically by the package.
 
-## Build the packages
+---
 
+## Development
+
+To build the Debian and RPM packages:
 ```bash
 ./packaging/build.sh
 ```
+The build script now uses the current version (`1.1.0`) and creates:
+- `dist/light-pdf_1.1.0_all.deb`
+- `dist/light-pdf-1.1.0-1.fc45.noarch.rpm`
 
-The script writes the RPM and DEB to `dist/`. It needs `ar`, `tar`, `xz`, and `rpmbuild`. If `rpmbuild` is not installed but the `rpm` binary is, the script uses a local `rpmbuild` symlink.
-
-## Implementation notes
-
-Light-PDF is a single Python file. Poppler renders each page into a cached Cairo surface, and surfaces outside the visible range are released so long documents do not grow without bound. Text selection uses Poppler's text layout and selection regions, grouped into lines so a drag selects reading-order text rather than a rectangular block.
-
-Built and tested on Fedora 45 x86_64 with GTK 3.24.52 and Poppler 26.08.0.
+---
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+MIT – see [LICENSE](LICENSE).
